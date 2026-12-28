@@ -22,8 +22,8 @@
 - Output is always valid JSON -> the same check command (unparsable output is NOT_EARNED) -> the report in factory/runs/ -> the homework author.
 
 ## 6. How to get a refusal on a known bug
-- Known bug: unresolved tickets can be returned (breaks R1). The broken `bad.mjs` must be REJECTED.
-- The report must name scenario R1.1 as the failed scenario.
+- Known bug: the glossary is ignored (breaks R2 and R4 in the hidden cases). The broken `bad.mjs` must be REJECTED.
+- The report must name scenarios R2.1 and R4.1 as the failed scenarios.
 
 ## 7. Limits and hand-off to a human
 - Limits: English only, exact word match, titles only, no fuzzy matching.
