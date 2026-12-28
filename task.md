@@ -18,8 +18,8 @@
 - Edge case: two resolved tickets with the same score 2 -> the first one in the list is returned.
 
 ## 5. Criterion -> command -> artifact -> owner
-- Matches spec scenarios R1.1 to R4.1 -> `node --test` -> test report in `homework/` -> the homework author.
-- Output is always valid single-line JSON -> run the program with sample input from stdin -> saved output file -> the homework author.
+- Matches scenarios R1.1 to R4.1 -> node factory/factory.mjs check domain --candidate <file> -> a report in factory/runs/ -> the homework author.
+- Output is always valid JSON -> the same check command (unparsable output is NOT_EARNED) -> the report in factory/runs/ -> the homework author.
 
 ## 6. How to get a refusal on a known bug
 - Known bug: unresolved tickets can be returned (breaks R1). The broken `bad.mjs` must be REJECTED.
