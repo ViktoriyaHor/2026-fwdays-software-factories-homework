@@ -4,5 +4,12 @@
   "hiddenCount": 4,
   "approvedBy": "Viktoriia",
   "approvedAt": "2026-12-28T17:13:15Z",
-  "releases": []
+  "releases": [
+    {
+      "candidateSha": "700ef0e461c61fa6b4c324709ca0ef985eb6c5478652ec464ec634cee7063957",
+      "report": "2026-12-28_17-56-56Z-700ef0e4.json",
+      "releasedBy": "Viktoriia Khoroshun",
+      "releasedAt": "2026-12-28T18:24:41Z"
+    }
+  ]
 }
