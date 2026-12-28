@@ -6,7 +6,10 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSy
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { check } from './factory.mjs';
+import { approve, check as rawCheck, release } from './factory.mjs';
+
+// Every fake domain is approved at once; its approvals file sits next to the domain folder.
+const check = (domain, opts = {}) => rawCheck(domain, { approvalsFile: join(dirname(domain), 'approvals.json'), ...opts });
 
 const factoryFile = join(dirname(fileURLToPath(import.meta.url)), 'factory.mjs');
 
@@ -32,7 +35,9 @@ function makeDomain(candidateCode) {
   put('public.json', JSON.stringify([{ id: 'p1', rule: 'R1', scenario: 'R1.1', input: { n: 2 }, expected: { out: 4 } }]));
   put('control/hidden.json', JSON.stringify([{ id: 'h1', rule: 'R2', scenario: 'R2.1', input: { n: 20 }, expected: { out: 40 } }]));
   put('src/cand.mjs', candidateCode);
-  return { root, domain, runsDir: join(root, 'runs') };
+  const approvalsFile = join(root, 'approvals.json');
+  approve(domain, { by: 'Tester', approvalsFile, runsDir: join(root, 'approve-log') });
+  return { root, domain, runsDir: join(root, 'runs'), approvalsFile };
 }
 const run = (candidateCode, extra = {}) => {
   const d = makeDomain(candidateCode);
@@ -119,8 +124,10 @@ test('a candidate outside the repo is logged by file name only, no temp path', (
 
 test('a candidate inside the repo is logged relative to the repo root', () => {
   const d = makeDomain(GOOD);
-  check(join(factoryFile, '..', '..', 'domain'), { runsDir: d.runsDir, candidate: join(factoryFile, '..', '..', 'domain', 'control', 'good.mjs') });
-  const line = JSON.parse(readFileSync(join(d.runsDir, 'log.jsonl'), 'utf8'));
+  const real = join(factoryFile, '..', '..', 'domain');
+  approve(real, { by: 'Tester', approvalsFile: d.approvalsFile, runsDir: join(d.root, 'approve-log') });
+  check(real, { approvalsFile: d.approvalsFile, runsDir: d.runsDir, candidate: join(factoryFile, '..', '..', 'domain', 'control', 'good.mjs') });
+  const line = JSON.parse(readFileSync(join(d.runsDir, 'log.jsonl'), 'utf8').trim().split('\n').at(-1));
   assert.equal(line.candidate, 'domain/control/good.mjs');
   assert.equal(line.domain, 'domain');
 });
@@ -130,6 +137,7 @@ test('spec gate: missing scenario, missing case and unknown scenario stop the ru
   for (const [extra, message] of cases) {
     const d = makeDomain(GOOD);
     appendFileSync(join(d.domain, 'task.md'), extra);
+    approve(d.domain, { by: 'Tester', approvalsFile: d.approvalsFile, runsDir: join(d.root, 'approve-log') });   // the human approves the edited requirement
     const result = check(d.domain, { runsDir: d.runsDir });
     assert.equal(result.verdict, 'NOT_EARNED');
     assert.ok(result.reason.includes(message), result.reason);
@@ -144,9 +152,91 @@ test('--candidate checks another file and the command line prints counts only', 
   const d = makeDomain(DONE);
   const other = join(d.root, 'other.mjs');
   writeFileSync(other, GOOD);
-  const out = spawnSync(process.execPath, [factoryFile, 'check', d.domain, '--candidate', other, '--runs', d.runsDir], { encoding: 'utf8' });
+  const out = spawnSync(process.execPath, [factoryFile, 'check', d.domain, '--candidate', other, '--runs', d.runsDir, '--approvals', d.approvalsFile], { encoding: 'utf8' });
   assert.equal(out.stdout.trim(), 'public 1/1, hidden 1/1, verdict ACCEPTED');
   assert.equal(out.status, 0);
   assert.equal(readdirSync(d.runsDir).length, 2); // one report and log.jsonl
   rmSync(d.root, { recursive: true, force: true });
+});
+
+// ---- Human approval of the requirement and of the release ----
+const lastReport = d => join(d.runsDir, readdirSync(d.runsDir).filter(f => f !== 'log.jsonl').sort().at(-1));
+
+test('approve writes hashes and count, one key per line, never hidden case content', () => {
+  const d = makeDomain(GOOD);
+  const text = readFileSync(d.approvalsFile, 'utf8');
+  const a = JSON.parse(text);
+  assert.deepEqual(Object.keys(a), ['taskSha', 'hiddenSha', 'hiddenCount', 'approvedBy', 'approvedAt', 'releases']);
+  assert.equal(a.hiddenCount, 1);
+  assert.equal(a.approvedBy, 'Tester');
+  assert.ok(text.includes('\n  "taskSha"'));
+  assert.ok(!text.includes('"input"') && !text.includes('"expected"'));
+});
+
+test('no approvals file: check stops with "requirement not approved"', () => {
+  const d = makeDomain(GOOD);
+  rmSync(d.approvalsFile);
+  const r = check(d.domain, { runsDir: d.runsDir });
+  assert.equal(r.verdict, 'NOT_EARNED');
+  assert.equal(r.reason, 'requirement not approved');
+  assert.equal(r.cases.length, 0);
+});
+
+test('(a) editing task.md after approval: check refuses', () => {
+  const d = makeDomain(GOOD);
+  appendFileSync(join(d.domain, 'task.md'), '\nA small edit.\n');
+  const r = check(d.domain, { runsDir: d.runsDir });
+  assert.equal(r.verdict, 'NOT_EARNED');
+  assert.equal(r.reason, 'requirement changed after approval');
+  assert.equal(r.cases.length, 0);
+});
+
+test('editing the hidden cases after approval: check refuses too', () => {
+  const d = makeDomain(GOOD);
+  writeFileSync(join(d.domain, 'control/hidden.json'), JSON.stringify([{ id: 'h1', rule: 'R2', scenario: 'R2.1', input: { n: 20 }, expected: { out: 41 } }]));
+  assert.equal(check(d.domain, { runsDir: d.runsDir }).reason, 'requirement changed after approval');
+});
+
+test('release of an ACCEPTED report is recorded and check then shows RELEASED', () => {
+  const d = makeDomain(GOOD);
+  const r = check(d.domain, { runsDir: d.runsDir });
+  assert.equal(r.release, 'WAIT_FOR_HUMAN');
+  release(lastReport(d), { by: 'Boss', approvalsFile: d.approvalsFile });
+  const a = JSON.parse(readFileSync(d.approvalsFile, 'utf8'));
+  assert.equal(a.releases.length, 1);
+  assert.equal(a.releases[0].candidateSha, r.candidateSha);
+  assert.equal(check(d.domain, { runsDir: d.runsDir }).release, 'RELEASED');
+});
+
+test('(b) a release for sha A does not count for sha B', () => {
+  const d = makeDomain(GOOD);
+  check(d.domain, { runsDir: d.runsDir });
+  release(lastReport(d), { by: 'Boss', approvalsFile: d.approvalsFile });
+  const other = join(d.root, 'other.mjs');
+  writeFileSync(other, GOOD + '\n// a different file, so a different sha');
+  const b = check(d.domain, { runsDir: d.runsDir, candidate: other });
+  assert.equal(b.verdict, 'ACCEPTED');
+  assert.equal(b.release, 'WAIT_FOR_HUMAN');
+});
+
+test('(c) release of a REJECTED report is refused', () => {
+  const d = makeDomain(HALF);
+  assert.equal(check(d.domain, { runsDir: d.runsDir }).verdict, 'REJECTED');
+  assert.throws(() => release(lastReport(d), { by: 'Boss', approvalsFile: d.approvalsFile }), /only ACCEPTED/);
+  assert.deepEqual(JSON.parse(readFileSync(d.approvalsFile, 'utf8')).releases, []);
+});
+
+test('(d) release when the report file is missing is refused (rule 4.3: no report, no acceptance)', () => {
+  const d = makeDomain(GOOD);
+  assert.throws(() => release(join(d.runsDir, 'nope.json'), { by: 'Boss', approvalsFile: d.approvalsFile }), /no report, no acceptance/);
+  assert.deepEqual(JSON.parse(readFileSync(d.approvalsFile, 'utf8')).releases, []);
+});
+
+test('release is refused without a name, and for a report made against another requirement', () => {
+  const d = makeDomain(GOOD);
+  check(d.domain, { runsDir: d.runsDir });
+  assert.throws(() => release(lastReport(d), { approvalsFile: d.approvalsFile }), /--by/);
+  appendFileSync(join(d.domain, 'task.md'), '\nNew rule.\n');
+  approve(d.domain, { by: 'Tester', approvalsFile: d.approvalsFile, runsDir: join(d.root, 'approve-log') });
+  assert.throws(() => release(lastReport(d), { by: 'Boss', approvalsFile: d.approvalsFile }), /approved requirement/);
 });

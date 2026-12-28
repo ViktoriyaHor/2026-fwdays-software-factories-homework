@@ -1,5 +1,8 @@
 // Generic checker. It knows only project.json and cases {id, input, expected}.
 // Usage: node factory/factory.mjs check <domainDir> [--candidate <file>] [--runs <dir>]
+//        node factory/factory.mjs approve <domainDir> --by <name>
+//        node factory/factory.mjs release <reportFile> --by <name>
+// Add [--approvals <file>] to any command to use another approvals file.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -78,6 +81,54 @@ export function appendLog(runsDir, entry) {
   appendFileSync(join(runsDir, 'log.jsonl'), JSON.stringify(entry) + '\n');
 }
 
+// ---- Human approvals: factory/approvals.json holds the approved requirement and the release records ----
+const defaultApprovals = join(here, 'approvals.json');
+const readApprovals = file => (existsSync(file) ? readJson(file) : null);
+const writeApprovals = (file, data) => writeFileSync(file, JSON.stringify(data, null, 2) + '\n');
+const needName = by => { if (!by || !by.trim()) throw new Error('--by <name> is required'); return by.trim(); };
+
+// Hashes of task.md and the hidden cases file, plus the number of hidden cases (never their content).
+function requirementHashes(domain) {
+  const project = readJson(join(domain, 'project.json'));
+  const taskFile = join(domain, 'task.md');
+  const hiddenFile = join(domain, project.hidden);
+  if (!existsSync(taskFile)) throw new Error('task.md not found');
+  if (!existsSync(hiddenFile)) throw new Error('hidden cases file not found');
+  return { taskSha: fileHash(taskFile), hiddenSha: fileHash(hiddenFile), hiddenCount: readJson(hiddenFile).length };
+}
+
+// A human approves the requirement as it is now. This replaces older approvals and release records.
+export function approve(domainDir, opts = {}) {
+  const domain = resolve(domainDir);
+  const by = needName(opts.by);
+  const file = resolve(opts.approvalsFile ?? defaultApprovals);
+  const t = stamps();
+  const data = { ...requirementHashes(domain), approvedBy: by, approvedAt: t.when, releases: [] };
+  mkdirSync(dirname(file), { recursive: true });
+  writeApprovals(file, data);
+  appendLog(opts.runsDir ?? join(here, 'runs'), { when: t.when, whenLocal: t.whenLocal, command: 'approve', domain: safePath(domain), role: 'human', who: by });
+  return data;
+}
+
+// A human releases one accepted report. Only that exact candidate sha is released.
+export function release(reportFile, opts = {}) {
+  const by = needName(opts.by);
+  const file = resolve(opts.approvalsFile ?? defaultApprovals);
+  const reportPath = resolve(reportFile);
+  if (!existsSync(reportPath)) throw new Error('report file not found: no report, no acceptance');
+  const report = readJson(reportPath);
+  if (report.verdict !== 'ACCEPTED') throw new Error(`report verdict is ${report.verdict}, only ACCEPTED can be released`);
+  if (!/^[0-9a-f]{64}$/.test(report.candidateSha ?? '')) throw new Error('report has no candidate sha');
+  const data = readApprovals(file);
+  if (!data) throw new Error('requirement not approved');
+  if (report.taskSha !== data.taskSha || report.hiddenSha !== data.hiddenSha) throw new Error('report was not made against the approved requirement');
+  const t = stamps();
+  data.releases = [...(data.releases ?? []), { candidateSha: report.candidateSha, report: basename(reportPath), releasedBy: by, releasedAt: t.when }];
+  writeApprovals(file, data);
+  appendLog(opts.runsDir ?? dirname(reportPath), { when: t.when, whenLocal: t.whenLocal, command: 'release', sha: report.candidateSha.slice(0, 12), role: 'human', who: by, report: basename(reportPath) });
+  return data;
+}
+
 // ---- The check command ----
 // opts.candidate: file to check. opts.runsDir: where reports go. opts.afterCase: test hook, called after each case.
 export function check(domainDir, opts = {}) {
@@ -99,6 +150,11 @@ export function check(domainDir, opts = {}) {
     report.hiddenSha = existsSync(hiddenFile) ? fileHash(hiddenFile) : null;
     if (!report.taskSha) throw new Error('task.md not found');
     if (!report.hiddenSha) throw new Error('hidden cases file not found');
+
+    // Human approval: the requirement must be approved and must not have changed since.
+    const approved = readApprovals(resolve(opts.approvalsFile ?? defaultApprovals));
+    if (!approved) throw new Error('requirement not approved');
+    if (approved.taskSha !== report.taskSha || approved.hiddenSha !== report.hiddenSha) throw new Error('requirement changed after approval');
 
     const all = [
       ...readJson(join(domain, project.public)).map(c => ({ ...c, gate: 'public' })),
@@ -133,6 +189,8 @@ export function check(domainDir, opts = {}) {
     // step 7: verdict from results only
     const statuses = report.cases.map(c => c.status);
     report.verdict = statuses.includes('not_earned') ? 'NOT_EARNED' : statuses.includes('failed') ? 'REJECTED' : 'ACCEPTED';
+    // Only a release record for exactly this candidate sha counts. Any other sha does not.
+    if (report.verdict === 'ACCEPTED' && approved.releases?.some(r => r.candidateSha === before)) report.release = 'RELEASED';
   } catch (err) {
     report.verdict = 'NOT_EARNED';
     report.reason = err.message;
@@ -164,11 +222,20 @@ export function check(domainDir, opts = {}) {
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [cmd, domainDir, ...rest] = process.argv.slice(2);
   const flag = name => { const i = rest.indexOf(name); return i >= 0 ? rest[i + 1] : undefined; };
+  const approvalsFile = flag('--approvals');
+  if (cmd === 'approve' || cmd === 'release') {
+    try {
+      if (cmd === 'approve') approve(domainDir, { by: flag('--by'), approvalsFile, runsDir: flag('--runs') });
+      else release(domainDir, { by: flag('--by'), approvalsFile, runsDir: flag('--runs') });
+      console.log(cmd === 'approve' ? 'requirement approved' : 'release recorded');
+    } catch (err) { console.error(`${cmd} refused: ${err.message}`); process.exit(2); }
+    process.exit(0);
+  }
   if (cmd !== 'check' || !domainDir) {
-    console.error('Usage: node factory/factory.mjs check <domainDir> [--candidate <file>]');
+    console.error('Usage: node factory/factory.mjs check|approve <domainDir> | release <reportFile>');
     process.exit(2);
   }
-  const r = check(domainDir, { candidate: flag('--candidate'), runsDir: flag('--runs') });
+  const r = check(domainDir, { candidate: flag('--candidate'), runsDir: flag('--runs'), approvalsFile });
   console.log(`public ${r.counts.public.passed}/${r.counts.public.total}, hidden ${r.counts.hidden.passed}/${r.counts.hidden.total}, verdict ${r.verdict}` +
     (r.reason ? ` (${r.reason})` : ''));
   process.exit(r.verdict === 'ACCEPTED' ? 0 : r.verdict === 'REJECTED' ? 1 : 2);
