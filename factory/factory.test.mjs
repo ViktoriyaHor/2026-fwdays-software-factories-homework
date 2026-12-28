@@ -2,11 +2,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { approve, check as rawCheck, release } from './factory.mjs';
+import { approve, check as rawCheck, makeAgentCopy, release } from './factory.mjs';
 
 // Every fake domain is approved at once; its approvals file sits next to the domain folder.
 const check = (domain, opts = {}) => rawCheck(domain, { approvalsFile: join(dirname(domain), 'approvals.json'), ...opts });
@@ -239,4 +239,36 @@ test('release is refused without a name, and for a report made against another r
   appendFileSync(join(d.domain, 'task.md'), '\nNew rule.\n');
   approve(d.domain, { by: 'Tester', approvalsFile: d.approvalsFile, runsDir: join(d.root, 'approve-log') });
   assert.throws(() => release(lastReport(d), { by: 'Boss', approvalsFile: d.approvalsFile }), /approved requirement/);
+});
+
+test('make-agent-copy holds only what the agent may see', () => {
+  const d = makeDomain(GOOD);
+  const start = join(d.root, 'start.mjs');
+  const instr = join(d.root, 'instr.md');
+  writeFileSync(start, '// empty start');
+  writeFileSync(instr, 'Be careful.\n');
+  const out = join(d.root, 'agent');
+  const list = makeAgentCopy(d.domain, out, { start, instructions: instr });
+  assert.deepEqual([...list].sort(), ['CLAUDE.md', 'project.json', 'public.json', 'src/cand.mjs', 'task.md']);
+  assert.equal(existsSync(join(out, 'control')), false);
+  assert.equal(existsSync(join(out, 'hidden-cases.json')), false);
+  assert.equal(existsSync(join(out, 'hidden.json')), false);
+  const p = JSON.parse(readFileSync(join(out, 'project.json'), 'utf8'));
+  assert.equal('hidden' in p, false);
+  assert.equal('repeat' in p, false);
+  assert.equal(p.id, 'fake');
+  assert.equal(readFileSync(join(out, 'src/cand.mjs'), 'utf8'), '// empty start');
+  assert.equal(readFileSync(join(out, 'CLAUDE.md'), 'utf8'), readFileSync(instr, 'utf8'));
+  // refused: missing option, missing file, non-empty folder
+  assert.throws(() => makeAgentCopy(d.domain, join(d.root, 'a2'), { start }), /--instructions/);
+  assert.throws(() => makeAgentCopy(d.domain, join(d.root, 'a2'), { start, instructions: join(d.root, 'nope.md') }), /--instructions/);
+  assert.throws(() => makeAgentCopy(d.domain, join(d.root, 'a2'), { instructions: instr }), /--start/);
+  assert.throws(() => makeAgentCopy(d.domain, out, { start, instructions: instr }), /empty or new/);
+});
+
+test('make-agent-copy refuses a folder inside this repo', () => {
+  const d = makeDomain(GOOD);
+  const f = join(d.root, 'f.md');
+  writeFileSync(f, 'x');
+  assert.throws(() => makeAgentCopy(d.domain, join(dirname(factoryFile), '..', 'tmp-agent'), { start: f, instructions: f }), /outside this repo/);
 });

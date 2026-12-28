@@ -2,11 +2,12 @@
 // Usage: node factory/factory.mjs check <domainDir> [--candidate <file>] [--runs <dir>]
 //        node factory/factory.mjs approve <domainDir> --by <name>
 //        node factory/factory.mjs release <reportFile> --by <name>
+//        node factory/factory.mjs make-agent-copy <domainDir> <outDir> --start <file> --instructions <file>
 // Add [--approvals <file>] to any command to use another approvals file.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -129,6 +130,38 @@ export function release(reportFile, opts = {}) {
   return data;
 }
 
+// ---- Clean copy for the agent: only what it may see (no control/, no hidden cases, no hidden path) ----
+export function makeAgentCopy(domainDir, outDir, opts = {}) {
+  const domain = resolve(domainDir);
+  if (!opts.start || !existsSync(opts.start)) throw new Error('--start <file> is required and must exist');
+  if (!opts.instructions || !existsSync(opts.instructions)) throw new Error('--instructions <file> is required and must exist');
+  if (!outDir) throw new Error('<outDir> is required');
+  const out = resolve(outDir);
+  const rel = relative(repoRoot, out);
+  if (!rel || (!rel.startsWith('..') && !isAbsolute(rel))) throw new Error('<outDir> must be outside this repo');
+  if (existsSync(out) && readdirSync(out).length) throw new Error('<outDir> must be empty or new');
+  const project = readJson(join(domain, 'project.json'));
+  // Keep only these keys. "hidden" and "repeat" are dropped on purpose.
+  const slim = { id: project.id, command: project.command, writable: project.writable, public: project.public, limits: project.limits };
+  for (const name of [slim.writable, slim.public]) {
+    const r = relative(domain, resolve(domain, name));
+    if (!r || r.startsWith('..') || isAbsolute(r)) throw new Error(`path leaves the domain folder: ${name}`);
+  }
+  const files = [
+    ['task.md', join(domain, 'task.md')],
+    [slim.public, join(domain, slim.public)],
+    [slim.writable, resolve(opts.start)],
+    ['CLAUDE.md', resolve(opts.instructions)]
+  ];
+  for (const [name, from] of files) if (!existsSync(from)) throw new Error(`file not found: ${name}`);
+  for (const [name, from] of files) {
+    mkdirSync(dirname(join(out, name)), { recursive: true });
+    copyFileSync(from, join(out, name));
+  }
+  writeFileSync(join(out, 'project.json'), JSON.stringify(slim, null, 2) + '\n');
+  return ['project.json', ...files.map(f => f[0])];
+}
+
 // ---- The check command ----
 // opts.candidate: file to check. opts.runsDir: where reports go. opts.afterCase: test hook, called after each case.
 export function check(domainDir, opts = {}) {
@@ -231,8 +264,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     } catch (err) { console.error(`${cmd} refused: ${err.message}`); process.exit(2); }
     process.exit(0);
   }
+  if (cmd === 'make-agent-copy') {
+    try {
+      const list = makeAgentCopy(domainDir, rest[0], { start: flag('--start'), instructions: flag('--instructions') });
+      console.log(`agent copy made in ${resolve(rest[0])}:\n` + list.map(f => `  ${f}`).join('\n'));
+    } catch (err) { console.error(`make-agent-copy refused: ${err.message}`); process.exit(2); }
+    process.exit(0);
+  }
   if (cmd !== 'check' || !domainDir) {
-    console.error('Usage: node factory/factory.mjs check|approve <domainDir> | release <reportFile>');
+    console.error('Usage: node factory/factory.mjs check|approve <domainDir> | release <reportFile> | make-agent-copy <domainDir> <outDir>');
     process.exit(2);
   }
   const r = check(domainDir, { candidate: flag('--candidate'), runsDir: flag('--runs'), approvalsFile });
