@@ -1,5 +1,6 @@
 // Generic checker. It knows only project.json and cases {id, input, expected}.
-// Usage: node factory/factory.mjs check <domainDir> [--candidate <file>] [--runs <dir>]
+// Usage: node factory/factory.mjs check <domainDir> [--candidate <file>] [--runs <dir>] [--teacher]
+//        (--teacher runs the public and repeat cases only and never reads the hidden file)
 //        node factory/factory.mjs approve <domainDir> --by <name>
 //        node factory/factory.mjs release <reportFile> --by <name>
 //        node factory/factory.mjs make-agent-copy <domainDir> <outDir> --start <file> --instructions <file>
@@ -18,7 +19,8 @@ const readJson = file => JSON.parse(readFileSync(file, 'utf8'));
 const fileHash = file => sha256(readFileSync(file));
 
 // ---- Spec gate: task.md must line up with the cases (no case is run before this passes) ----
-export function specGate(taskText, cases) {
+// partial = true when some cases (the hidden ones) are not available, so a scenario without a case is not an error.
+export function specGate(taskText, cases, partial = false) {
   const scenarios = []; // {id, req}
   const reqs = [];
   for (const line of taskText.split(/\r?\n/)) {
@@ -33,8 +35,7 @@ export function specGate(taskText, cases) {
   for (const r of reqs) if (!scenarios.some(s => s.req === r)) return `${r} has no scenario`;
   for (const s of scenarios) {
     const n = cases.filter(c => c.scenario === s.id).length;
-    if (n === 0) return `${s.id} has no case`;
-    if (n > 1) return `${s.id} has ${n} cases, expected exactly one`;
+    if (n === 0 && !partial) return `${s.id} has no case`;   // at least one case per scenario
   }
   for (const c of cases) if (!scenarios.some(s => s.id === c.scenario)) return `case ${c.id} names unknown scenario ${c.scenario}`;
   return null;
@@ -118,6 +119,7 @@ export function release(reportFile, opts = {}) {
   const reportPath = resolve(reportFile);
   if (!existsSync(reportPath)) throw new Error('report file not found: no report, no acceptance');
   const report = readJson(reportPath);
+  if (report.mode === 'teacher') throw new Error('a teacher report cannot be released');
   if (report.verdict !== 'ACCEPTED') throw new Error(`report verdict is ${report.verdict}, only ACCEPTED can be released`);
   if (!/^[0-9a-f]{64}$/.test(report.candidateSha ?? '')) throw new Error('report has no candidate sha');
   const data = readApprovals(file);
@@ -170,9 +172,13 @@ export function check(domainDir, opts = {}) {
   const project = readJson(join(domain, 'project.json'));
   const candidate = resolve(opts.candidate ?? join(domain, project.writable));
   const taskFile = join(domain, 'task.md');
-  const hiddenFile = join(domain, project.hidden);
+  const teacher = opts.teacher === true;                    // teacher mode never touches the hidden file
+  const hiddenFile = teacher ? null : join(domain, project.hidden);
   const report = { candidateSha: null, project: project.id, taskSha: null, hiddenSha: null, cases: [], failures: [], verdict: 'NOT_EARNED', reason: null, release: 'WAIT_FOR_HUMAN' };
-  const counts = { public: { passed: 0, total: 0 }, hidden: { passed: 0, total: 0 } };
+  const counts = teacher
+    ? { public: { passed: 0, total: 0 }, repeat: { passed: 0, total: 0 } }
+    : { public: { passed: 0, total: 0 }, hidden: { passed: 0, total: 0 } };
+  if (teacher) report.mode = 'teacher';
   let tmp;
 
   try {
@@ -180,22 +186,25 @@ export function check(domainDir, opts = {}) {
     const before = fileHash(candidate);                       // step 2
     report.candidateSha = before;
     report.taskSha = existsSync(taskFile) ? fileHash(taskFile) : null;
-    report.hiddenSha = existsSync(hiddenFile) ? fileHash(hiddenFile) : null;
+    report.hiddenSha = !teacher && existsSync(hiddenFile) ? fileHash(hiddenFile) : null;
     if (!report.taskSha) throw new Error('task.md not found');
-    if (!report.hiddenSha) throw new Error('hidden cases file not found');
+    if (!teacher && !report.hiddenSha) throw new Error('hidden cases file not found');
+    const repeatFile = teacher && project.repeat ? join(domain, project.repeat) : null;
+    if (teacher && (!repeatFile || !existsSync(repeatFile))) throw new Error('repeat cases file not found');
 
     // Human approval: the requirement must be approved and must not have changed since.
     const approved = readApprovals(resolve(opts.approvalsFile ?? defaultApprovals));
     if (!approved) throw new Error('requirement not approved');
-    if (approved.taskSha !== report.taskSha || approved.hiddenSha !== report.hiddenSha) throw new Error('requirement changed after approval');
+    // Teacher mode can only compare task.md (it must not read the hidden file).
+    if (approved.taskSha !== report.taskSha || (!teacher && approved.hiddenSha !== report.hiddenSha)) throw new Error('requirement changed after approval');
 
     const all = [
       ...readJson(join(domain, project.public)).map(c => ({ ...c, gate: 'public' })),
-      ...readJson(hiddenFile).map(c => ({ ...c, gate: 'hidden' }))
+      ...(teacher ? readJson(repeatFile).map(c => ({ ...c, gate: 'repeat' })) : readJson(hiddenFile).map(c => ({ ...c, gate: 'hidden' })))
     ];
     const ids = all.map(c => c.id);
     if (new Set(ids).size !== ids.length) throw new Error('duplicate case id');
-    const gap = specGate(readFileSync(taskFile, 'utf8'), all);  // step 10
+    const gap = specGate(readFileSync(taskFile, 'utf8'), all, teacher);  // step 10
     if (gap) throw new Error(`spec gate: ${gap}`);
 
     tmp = realpathSync(mkdtempSync(join(tmpdir(), 'factory-')));  // step 3
@@ -223,13 +232,14 @@ export function check(domainDir, opts = {}) {
     const statuses = report.cases.map(c => c.status);
     report.verdict = statuses.includes('not_earned') ? 'NOT_EARNED' : statuses.includes('failed') ? 'REJECTED' : 'ACCEPTED';
     // Only a release record for exactly this candidate sha counts. Any other sha does not.
-    if (report.verdict === 'ACCEPTED' && approved.releases?.some(r => r.candidateSha === before)) report.release = 'RELEASED';
+    if (teacher) report.release = 'NOT_FOR_RELEASE';          // a teacher check is never a release
+    else if (report.verdict === 'ACCEPTED' && approved.releases?.some(r => r.candidateSha === before)) report.release = 'RELEASED';
   } catch (err) {
     report.verdict = 'NOT_EARNED';
     report.reason = err.message;
     if (err.message === 'candidate changed') {
       for (const c of report.cases) c.status = 'not_earned';
-      counts.public.passed = counts.hidden.passed = 0;
+      for (const g of Object.values(counts)) g.passed = 0;
     }
   } finally {
     if (tmp) rmSync(tmp, { recursive: true, force: true });
@@ -246,7 +256,7 @@ export function check(domainDir, opts = {}) {
     when: t.when, whenLocal: t.whenLocal, command: 'check', domain: safePath(domain),
     candidate: safePath(candidate),
     sha: (report.candidateSha ?? '').slice(0, 12), verdict: report.verdict, counts,
-    role: 'checker', who: null, report: reportName
+    ...(teacher ? { mode: 'teacher' } : {}), role: 'checker', who: null, report: reportName
   });
   return { ...report, counts, reportName };
 }
@@ -275,8 +285,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.error('Usage: node factory/factory.mjs check|approve <domainDir> | release <reportFile> | make-agent-copy <domainDir> <outDir>');
     process.exit(2);
   }
-  const r = check(domainDir, { candidate: flag('--candidate'), runsDir: flag('--runs'), approvalsFile });
-  console.log(`public ${r.counts.public.passed}/${r.counts.public.total}, hidden ${r.counts.hidden.passed}/${r.counts.hidden.total}, verdict ${r.verdict}` +
+  const teacher = rest.includes('--teacher');
+  const r = check(domainDir, { candidate: flag('--candidate'), runsDir: flag('--runs'), approvalsFile, teacher });
+  const second = teacher ? 'repeat' : 'hidden';
+  if (teacher) console.log('TEACHER MODE: hidden cases not run');
+  console.log(`public ${r.counts.public.passed}/${r.counts.public.total}, ${second} ${r.counts[second].passed}/${r.counts[second].total}, verdict ${r.verdict}` +
     (r.reason ? ` (${r.reason})` : ''));
   process.exit(r.verdict === 'ACCEPTED' ? 0 : r.verdict === 'REJECTED' ? 1 : 2);
 }

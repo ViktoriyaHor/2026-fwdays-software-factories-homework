@@ -30,10 +30,11 @@ function makeDomain(candidateCode) {
   mkdirSync(join(domain, 'src'), { recursive: true });
   mkdirSync(join(domain, 'control'));
   const put = (file, text) => writeFileSync(join(domain, file), text);
-  put('project.json', JSON.stringify({ id: 'fake', command: 'node src/cand.mjs', writable: 'src/cand.mjs', public: 'public.json', hidden: 'control/hidden.json', limits: { attempts: 2, seconds: 5 } }));
+  put('project.json', JSON.stringify({ id: 'fake', command: 'node src/cand.mjs', writable: 'src/cand.mjs', public: 'public.json', hidden: 'control/hidden.json', repeat: 'control/repeat.json', limits: { attempts: 2, seconds: 5 } }));
   put('task.md', '### Requirement: R1 Double\n\n#### Scenario: R1.1 small\n\n### Requirement: R2 Double big\n\n#### Scenario: R2.1 big\n');
   put('public.json', JSON.stringify([{ id: 'p1', rule: 'R1', scenario: 'R1.1', input: { n: 2 }, expected: { out: 4 } }]));
   put('control/hidden.json', JSON.stringify([{ id: 'h1', rule: 'R2', scenario: 'R2.1', input: { n: 20 }, expected: { out: 40 } }]));
+  put('control/repeat.json', JSON.stringify([{ id: 'r1', rule: 'R2', scenario: 'R2.1', input: { n: 30 }, expected: { out: 60 } }]));
   put('src/cand.mjs', candidateCode);
   const approvalsFile = join(root, 'approvals.json');
   approve(domain, { by: 'Tester', approvalsFile, runsDir: join(root, 'approve-log') });
@@ -271,4 +272,64 @@ test('make-agent-copy refuses a folder inside this repo', () => {
   const f = join(d.root, 'f.md');
   writeFileSync(f, 'x');
   assert.throws(() => makeAgentCopy(d.domain, join(dirname(factoryFile), '..', 'tmp-agent'), { start: f, instructions: f }), /outside this repo/);
+});
+
+test('spec gate: two cases for one scenario are fine (at least one per scenario)', () => {
+  const d = makeDomain(GOOD);
+  writeFileSync(join(d.domain, 'public.json'), JSON.stringify([
+    { id: 'p1', rule: 'R1', scenario: 'R1.1', input: { n: 2 }, expected: { out: 4 } },
+    { id: 'p2', rule: 'R1', scenario: 'R1.1', input: { n: 3 }, expected: { out: 6 } }]));
+  approve(d.domain, { by: 'Tester', approvalsFile: d.approvalsFile, runsDir: join(d.root, 'approve-log') });
+  assert.equal(check(d.domain, { runsDir: d.runsDir }).verdict, 'ACCEPTED');
+});
+
+// ---- Teacher mode: public and repeat cases only, the hidden file is never read ----
+const realDomain = join(factoryFile, '..', '..', 'domain');
+const realTeacher = file => {
+  const d = makeDomain(GOOD);                                   // only used for its temp folders and approvals file
+  approve(realDomain, { by: 'Tester', approvalsFile: d.approvalsFile, runsDir: join(d.root, 'approve-log') });
+  return check(realDomain, { approvalsFile: d.approvalsFile, runsDir: d.runsDir, candidate: join(realDomain, 'control', file), teacher: true });
+};
+
+test('teacher mode on the real domain: bad.mjs is REJECTED, good.mjs is ACCEPTED', () => {
+  const bad = realTeacher('bad.mjs');
+  assert.equal(bad.verdict, 'REJECTED');
+  assert.ok(bad.counts.repeat.passed < bad.counts.repeat.total);
+  const good = realTeacher('good.mjs');
+  assert.equal(good.verdict, 'ACCEPTED');
+  assert.deepEqual(good.counts, { public: { passed: 2, total: 2 }, repeat: { passed: 3, total: 3 } });
+});
+
+test('teacher mode never reads the hidden file, saves mode "teacher", and cannot be released', () => {
+  const d = makeDomain(GOOD);
+  rmSync(join(d.domain, 'control/hidden.json'));                // a normal check cannot run now, a teacher check can
+  const r = check(d.domain, { runsDir: d.runsDir, teacher: true });
+  assert.equal(r.verdict, 'ACCEPTED');
+  assert.equal(r.hiddenSha, null);
+  assert.equal(r.release, 'NOT_FOR_RELEASE');
+  assert.deepEqual(r.cases.map(c => c.gate), ['public', 'repeat']);
+  const report = JSON.parse(readFileSync(join(d.runsDir, r.reportName), 'utf8'));
+  assert.equal(report.mode, 'teacher');
+  assert.throws(() => release(join(d.runsDir, r.reportName), { by: 'Boss', approvalsFile: d.approvalsFile }), /teacher report/);
+});
+
+test('teacher mode still checks the task.md approval and prints the banner on the command line', () => {
+  const d = makeDomain(GOOD);
+  const args = ['check', d.domain, '--teacher', '--runs', d.runsDir, '--approvals', d.approvalsFile];
+  const out = spawnSync(process.execPath, [factoryFile, ...args], { encoding: 'utf8' });
+  assert.equal(out.stdout, 'TEACHER MODE: hidden cases not run\npublic 1/1, repeat 1/1, verdict ACCEPTED\n');
+  appendFileSync(join(d.domain, 'task.md'), '\nA small edit.\n');
+  const r = check(d.domain, { runsDir: d.runsDir, teacher: true });
+  assert.equal(r.reason, 'requirement changed after approval');
+});
+
+test('a normal check still refuses when the hidden file is missing, and its report has no mode', () => {
+  const d = makeDomain(GOOD);
+  const ok = check(d.domain, { runsDir: d.runsDir });
+  assert.equal('mode' in JSON.parse(readFileSync(join(d.runsDir, ok.reportName), 'utf8')), false);
+  rmSync(join(d.domain, 'control/hidden.json'));
+  const r = check(d.domain, { runsDir: d.runsDir });
+  assert.equal(r.verdict, 'NOT_EARNED');
+  assert.equal(r.reason, 'hidden cases file not found');
+  assert.equal(r.cases.length, 0);
 });
